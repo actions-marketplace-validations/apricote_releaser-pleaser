@@ -21,6 +21,18 @@ inputs:
     description: "List of updaters that are run. Default updaters can be removed by specifying them as -name. Multiple updaters should be concatenated with a comma. Default Updaters: changelog,generic"
     required: false
     default: ""
+  commit-parser:
+    description: "Format of the commit messages. One of: conventional-commits (default), scoped"
+    required: false
+    default: ""
+  versioning:
+    description: "Versioning scheme. One of: semver (default), calver"
+    required: false
+    default: ""
+  calver-format:
+    description: "Format of CalVer versions, only used with versioning: calver. Default: YYYY.WW.MICRO"
+    required: false
+    default: ""
   forge:
     description: "Forge this action is run against"
     required: false
@@ -37,17 +49,28 @@ inputs:
     description: "Name of the repository"
     required: false
     default: ""
+  signing-key:
+    description: "ASCII-armored OpenPGP private key used to sign the release commit"
+    required: false
+    default: ""
+  signing-key-passphrase:
+    description: "Passphrase of the signing key, if it is encrypted"
+    required: false
+    default: ""
   # Remember to update docs/reference/github-action.md
 outputs: { }
 runs:
   using: 'docker'
-  image: docker://ghcr.io/apricote/releaser-pleaser:v0.9.0 # x-releaser-pleaser-version
+  image: docker://ghcr.io/apricote/releaser-pleaser:v0.10.0-alpha.0 # x-releaser-pleaser-version
   args:
     - run
     - --forge=${{ inputs.forge }}
     - --branch=${{ inputs.branch }}
     - --extra-files="${{ inputs.extra-files }}"
     - --updaters="${{ inputs.updaters }}"
+    - --commit-parser=${{ inputs.commit-parser }}
+    - --versioning=${{ inputs.versioning }}
+    - --calver-format=${{ inputs.calver-format }}
     - --api-url=${{ inputs.api-url }}
     - --api-token=${{ inputs.token }}
     - --owner=${{ inputs.owner }}
@@ -55,3 +78,5 @@ runs:
   env:
     GITHUB_TOKEN: "${{ inputs.token }}"
     GITHUB_USER: "oauth2"
+    RELEASER_PLEASER_SIGNING_KEY: "${{ inputs.signing-key }}"
+    RELEASER_PLEASER_SIGNING_KEY_PASSPHRASE: "${{ inputs.signing-key-passphrase }}"

@@ -2,20 +2,18 @@ package gitlab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"slices"
-	"strings"
 
-	"github.com/blang/semver/v4"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
-	gitlab "gitlab.com/gitlab-org/api/client-go/v2"
+	gitlab "gitlab.com/gitlab-org/api/client-go/v3"
 
 	"github.com/apricote/releaser-pleaser/internal/forge"
 	"github.com/apricote/releaser-pleaser/internal/git"
-	"github.com/apricote/releaser-pleaser/internal/pointer"
 	"github.com/apricote/releaser-pleaser/internal/releasepr"
 )
 
@@ -33,6 +31,10 @@ const (
 	EnvProjectURL  = "CI_PROJECT_URL"
 	EnvProjectPath = "CI_PROJECT_PATH"
 )
+
+// ErrPaginationNotAdvancing is returned when the GitLab API points at a page that would
+// not advance the pagination, which we can not follow without looping forever.
+var ErrPaginationNotAdvancing = errors.New("pagination is not advancing")
 
 type GitLab struct {
 	options *Options
@@ -85,58 +87,47 @@ func (g *GitLab) CommitAuthor(ctx context.Context) (git.Author, error) {
 		return git.Author{}, err
 	}
 
-	// TODO: Return bot when nothing is returned?
+	name := user.Name
+	if name == "" {
+		name = user.Username
+	}
+
+	email := user.CommitEmail
+	if email == "" {
+		email = user.Email
+	}
+	if email == "" {
+		email = user.PublicEmail
+	}
 
 	return git.Author{
-		Name:  user.Name,
-		Email: user.Email,
+		Name:  name,
+		Email: email,
 	}, nil
 }
 
-func (g *GitLab) LatestTags(ctx context.Context) (git.Releases, error) {
+func (g *GitLab) Tags(ctx context.Context) ([]git.Tag, error) {
 	g.log.DebugContext(ctx, "listing all tags in gitlab repository")
 
 	tags, err := all(func(listOptions gitlab.ListOptions) ([]*gitlab.Tag, *gitlab.Response, error) {
 		return g.client.Tags.ListTags(g.options.Path, &gitlab.ListTagsOptions{
-			OrderBy:     pointer.Pointer("updated"),
+			OrderBy:     new("updated"),
 			ListOptions: listOptions,
 		}, gitlab.WithContext(ctx))
 	})
 	if err != nil {
-		return git.Releases{}, err
+		return nil, err
 	}
 
-	var releases git.Releases
+	result := make([]git.Tag, 0, len(tags))
 	for _, glTag := range tags {
-		tag := &git.Tag{
+		result = append(result, git.Tag{
 			Hash: glTag.Commit.ID,
 			Name: glTag.Name,
-		}
-
-		version, err := semver.Parse(strings.TrimPrefix(tag.Name, "v"))
-		if err != nil {
-			g.log.WarnContext(
-				ctx, "unable to parse tag as semver, skipping",
-				"tag.name", tag.Name,
-				"tag.hash", tag.Hash,
-				"error", err,
-			)
-			continue
-		}
-
-		if releases.Latest == nil {
-			releases.Latest = tag
-		}
-		if len(version.Pre) == 0 {
-			// Stable version tag
-			// We return once we have found the latest stable tag, not needed to look at every single tag.
-			releases.Stable = tag
-			break
-		}
-
+		})
 	}
 
-	return releases, nil
+	return result, nil
 }
 
 func (g *GitLab) CommitsSince(ctx context.Context, tag *git.Tag) ([]git.Commit, error) {
@@ -232,9 +223,9 @@ func (g *GitLab) EnsureLabelsExist(ctx context.Context, labels []releasepr.Label
 		}) {
 			g.log.Info("creating label in repository", "label.name", label)
 			_, _, err := g.client.Labels.CreateLabel(g.options.Path, &gitlab.CreateLabelOptions{
-				Name:        pointer.Pointer(label.Name),
-				Color:       pointer.Pointer("#" + label.Color),
-				Description: pointer.Pointer(label.Description),
+				Name:        new(label.Name),
+				Color:       new("#" + label.Color),
+				Description: new(label.Description),
 			},
 			)
 			if err != nil {
@@ -250,13 +241,11 @@ func (g *GitLab) PullRequestForBranch(ctx context.Context, branch string) (*rele
 	// There should only be a single open merge request from branch into g.options.BaseBranch at any given moment.
 	// We can skip pagination and just return the first result.
 	mrs, _, err := g.client.MergeRequests.ListProjectMergeRequests(g.options.Path, &gitlab.ListProjectMergeRequestsOptions{
-		State:        pointer.Pointer(PRStateOpen),
-		SourceBranch: pointer.Pointer(branch),
-		TargetBranch: pointer.Pointer(g.options.BaseBranch),
-		ListOptions: gitlab.ListOptions{
-			Page:    1,
-			PerPage: PerPageMax,
-		},
+		State:        new(PRStateOpen),
+		SourceBranch: new(branch),
+		TargetBranch: new(g.options.BaseBranch),
+		Page:         1,
+		PerPage:      PerPageMax,
 	}, gitlab.WithContext(ctx))
 	if err != nil {
 		return nil, err
@@ -338,7 +327,7 @@ func (g *GitLab) SetPullRequestLabels(ctx context.Context, pr *releasepr.Release
 
 func (g *GitLab) ClosePullRequest(ctx context.Context, pr *releasepr.ReleasePullRequest) error {
 	_, _, err := g.client.MergeRequests.UpdateMergeRequest(g.options.Path, pr.ID, &gitlab.UpdateMergeRequestOptions{
-		StateEvent: pointer.Pointer(PRStateEventClose),
+		StateEvent: new(PRStateEventClose),
 	}, gitlab.WithContext(ctx))
 
 	if err != nil {
@@ -351,9 +340,9 @@ func (g *GitLab) ClosePullRequest(ctx context.Context, pr *releasepr.ReleasePull
 func (g *GitLab) PendingReleases(ctx context.Context, pendingLabel releasepr.Label) ([]*releasepr.ReleasePullRequest, error) {
 	glMRs, err := all(func(listOptions gitlab.ListOptions) ([]*gitlab.BasicMergeRequest, *gitlab.Response, error) {
 		return g.client.MergeRequests.ListProjectMergeRequests(g.options.Path, &gitlab.ListProjectMergeRequestsOptions{
-			State:        pointer.Pointer(PRStateMerged),
+			State:        new(PRStateMerged),
 			Labels:       &gitlab.LabelOptions{pendingLabel.Name},
-			TargetBranch: pointer.Pointer(g.options.BaseBranch),
+			TargetBranch: new(g.options.BaseBranch),
 			ListOptions:  listOptions,
 		}, gitlab.WithContext(ctx))
 	})
@@ -384,6 +373,12 @@ func (g *GitLab) CreateRelease(ctx context.Context, commit git.Commit, title, ch
 	return nil
 }
 
+// all fetches every page of an offset-paginated GitLab API endpoint.
+//
+// Pagination is driven exclusively by the X-Next-Page header (resp.NextPage), never by
+// X-Total-Pages. Some GitLab instances report an X-Total-Pages that disagrees with the
+// page actually being served, which previously made this loop request page 0 over and
+// over again without ever terminating.
 func all[T any](f func(listOptions gitlab.ListOptions) ([]T, *gitlab.Response, error)) ([]T, error) {
 	results := make([]T, 0)
 	page := int64(1)
@@ -396,9 +391,17 @@ func all[T any](f func(listOptions gitlab.ListOptions) ([]T, *gitlab.Response, e
 
 		results = append(results, pageResults...)
 
-		if page == resp.TotalPages || resp.TotalPages == 0 {
+		// An empty X-Next-Page header is reported as page 0 and marks the last page.
+		if resp.NextPage == 0 {
 			return results, nil
 		}
+
+		// The next page must be strictly after the current one. Anything else would make
+		// us fetch the same pages forever.
+		if resp.NextPage <= page {
+			return nil, fmt.Errorf("%w: server returned next page %d while serving page %d", ErrPaginationNotAdvancing, resp.NextPage, page)
+		}
+
 		page = resp.NextPage
 	}
 }

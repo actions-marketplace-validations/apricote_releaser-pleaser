@@ -16,6 +16,18 @@ spec:
       description: "List of updaters that are run. Default updaters can be removed by specifying them as -name. Multiple updaters should be concatenated with a comma. Default Updaters: changelog,generic"
       default: ""
 
+    commit-parser:
+      description: "Format of the commit messages. One of: conventional-commits (default), scoped"
+      default: ""
+
+    versioning:
+      description: "Versioning scheme. One of: semver (default), calver"
+      default: ""
+
+    calver-format:
+      description: "Format of CalVer versions, only used with versioning: calver. Default: YYYY.WW.MICRO"
+      default: ""
+
     stage:
       default: build
       description: 'Defines the build stage'
@@ -44,7 +56,7 @@ releaser-pleaser:
   resource_group: releaser-pleaser
 
   image:
-    name: ghcr.io/apricote/releaser-pleaser:v0.9.0 # x-releaser-pleaser-version
+    name: ghcr.io/apricote/releaser-pleaser:v0.10.0-alpha.0 # x-releaser-pleaser-version
     entrypoint: [ "" ]
   variables:
     GITLAB_TOKEN: $[[ inputs.token ]]
@@ -54,4 +66,7 @@ releaser-pleaser:
         --forge=gitlab \
         --branch=$[[ inputs.branch ]] \
         --extra-files="$[[ inputs.extra-files ]]" \
-        --updaters="$[[ inputs.updaters ]]"
+        --updaters="$[[ inputs.updaters ]]" \
+        --commit-parser="$[[ inputs.commit-parser ]]" \
+        --versioning="$[[ inputs.versioning ]]" \
+        --calver-format="$[[ inputs.calver-format ]]"

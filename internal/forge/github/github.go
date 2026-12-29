@@ -9,14 +9,12 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/blang/semver/v4"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 
 	"github.com/apricote/releaser-pleaser/internal/forge"
 	"github.com/apricote/releaser-pleaser/internal/git"
-	"github.com/apricote/releaser-pleaser/internal/pointer"
 	"github.com/apricote/releaser-pleaser/internal/releasepr"
 )
 
@@ -92,7 +90,7 @@ func (g *GitHub) CommitAuthor(ctx context.Context) (git.Author, error) {
 	}, nil
 }
 
-func (g *GitHub) LatestTags(ctx context.Context) (git.Releases, error) {
+func (g *GitHub) Tags(ctx context.Context) ([]git.Tag, error) {
 	g.log.DebugContext(ctx, "listing all tags in github repository")
 
 	tags, err := all(func(listOptions github.ListOptions) ([]*github.RepositoryTag, *github.Response, error) {
@@ -102,40 +100,18 @@ func (g *GitHub) LatestTags(ctx context.Context) (git.Releases, error) {
 		)
 	})
 	if err != nil {
-		return git.Releases{}, err
+		return nil, err
 	}
 
-	var releases git.Releases
-
+	result := make([]git.Tag, 0, len(tags))
 	for _, ghTag := range tags {
-		tag := &git.Tag{
+		result = append(result, git.Tag{
 			Hash: ghTag.GetCommit().GetSHA(),
 			Name: ghTag.GetName(),
-		}
-
-		version, err := semver.Parse(strings.TrimPrefix(tag.Name, "v"))
-		if err != nil {
-			g.log.WarnContext(
-				ctx, "unable to parse tag as semver, skipping",
-				"tag.name", tag.Name,
-				"tag.hash", tag.Hash,
-				"error", err,
-			)
-			continue
-		}
-
-		if releases.Latest == nil {
-			releases.Latest = tag
-		}
-		if len(version.Pre) == 0 {
-			// Stable version tag
-			// We return once we have found the latest stable tag, not needed to look at every single tag.
-			releases.Stable = tag
-			break
-		}
+		})
 	}
 
-	return releases, nil
+	return result, nil
 }
 
 func (g *GitHub) CommitsSince(ctx context.Context, tag *git.Tag) ([]git.Commit, error) {
@@ -264,10 +240,10 @@ func (g *GitHub) EnsureLabelsExist(ctx context.Context, labels []releasepr.Label
 			g.log.Info("creating label in repository", "label.name", label.Name)
 			_, _, err = g.client.Issues.CreateLabel(
 				ctx, g.options.Owner, g.options.Repo,
-				&github.Label{
-					Name:        pointer.Pointer(label.Name),
-					Color:       pointer.Pointer(label.Color),
-					Description: pointer.Pointer(label.Description),
+				github.CreateIssueLabelRequest{
+					Name:        label.Name,
+					Color:       new(label.Color),
+					Description: new(label.Description),
 				},
 			)
 			if err != nil {
@@ -286,8 +262,7 @@ func (g *GitHub) PullRequestForBranch(ctx context.Context, branch string) (*rele
 			return g.client.PullRequests.ListPullRequestsWithCommit(ctx, g.options.Owner, g.options.Repo, branch, &listOptions)
 		})
 	if err != nil {
-		var ghErr *github.ErrorResponse
-		if errors.As(err, &ghErr) {
+		if ghErr, ok := errors.AsType[*github.ErrorResponse](err); ok {
 			if ghErr.Message == fmt.Sprintf("No commit found for SHA: %s", branch) {
 				return nil, nil
 			}
@@ -326,10 +301,10 @@ func (g *GitHub) CreatePullRequest(ctx context.Context, pr *releasepr.ReleasePul
 
 	ghPR, _, err := g.client.PullRequests.Create(
 		ctx, g.options.Owner, g.options.Repo,
-		&github.NewPullRequest{
+		github.CreatePullRequest{
 			Title: &pr.Title,
-			Head:  &pr.Head,
-			Base:  &g.options.BaseBranch,
+			Head:  pr.Head,
+			Base:  g.options.BaseBranch,
 			Body:  &pr.Description,
 		},
 	)
@@ -393,7 +368,7 @@ func (g *GitHub) ClosePullRequest(ctx context.Context, pr *releasepr.ReleasePull
 	_, _, err := g.client.PullRequests.Edit(
 		ctx, g.options.Owner, g.options.Repo,
 		int(pr.ID), &github.PullRequest{
-			State: pointer.Pointer(PRStateClosed),
+			State: new(PRStateClosed),
 		},
 	)
 	if err != nil {
@@ -448,8 +423,8 @@ func (g *GitHub) CreateRelease(ctx context.Context, commit git.Commit, title, ch
 	}
 	_, _, err := g.client.Repositories.CreateRelease(
 		ctx, g.options.Owner, g.options.Repo,
-		&github.RepositoryRelease{
-			TagName:         &title,
+		github.CreateReleaseRequest{
+			TagName:         title,
 			TargetCommitish: &commit.Hash,
 			Name:            &title,
 			Body:            &changelog,
@@ -536,6 +511,16 @@ func (g *Options) autodiscover() {
 	}
 }
 
+func (g *Options) clientOptions() []github.ClientOptionsFunc {
+	var opts []github.ClientOptionsFunc
+
+	if g.APIToken != "" {
+		opts = append(opts, github.WithAuthToken(g.APIToken))
+	}
+
+	return opts
+}
+
 type Options struct {
 	forge.Options
 
@@ -546,12 +531,12 @@ type Options struct {
 	Username string
 }
 
-func New(log *slog.Logger, options *Options) *GitHub {
+func New(log *slog.Logger, options *Options) (*GitHub, error) {
 	options.autodiscover()
 
-	client := github.NewClient(nil)
-	if options.APIToken != "" {
-		client = client.WithAuthToken(options.APIToken)
+	client, err := github.NewClient(options.clientOptions()...)
+	if err != nil {
+		return nil, err
 	}
 
 	gh := &GitHub{
@@ -561,5 +546,5 @@ func New(log *slog.Logger, options *Options) *GitHub {
 		log:    log.With("forge", "github"),
 	}
 
-	return gh
+	return gh, nil
 }

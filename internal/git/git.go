@@ -6,8 +6,11 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
+	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -26,6 +29,22 @@ type Commit struct {
 	Message string
 
 	PullRequest *PullRequest
+}
+
+// mergeMessageRegex matches the default subjects of merge commits created by git, GitHub, GitLab and Forgejo, e.g.
+// "Merge branch 'foo' into 'main'" or "Merge pull request #12 from owner/foo".
+var mergeMessageRegex = regexp.MustCompile(`^Merge (pull request|branch|branches|remote-tracking branch|tag|commit) `)
+
+// HasMergeMessage reports whether the commit has the default message of a merge commit. Merge commits with a custom
+// message, e.g. the title of the pull request, are not matched.
+func (c Commit) HasMergeMessage() bool {
+	return mergeMessageRegex.MatchString(c.Subject())
+}
+
+// Subject returns the first line of the commit message.
+func (c Commit) Subject() string {
+	subject, _, _ := strings.Cut(strings.TrimSpace(c.Message), "\n")
+	return strings.TrimSpace(subject)
 }
 
 func (c Commit) ShortHash() string {
@@ -169,7 +188,8 @@ func (r *Repository) UpdateFile(_ context.Context, path string, create bool, upd
 	return nil
 }
 
-func (r *Repository) Commit(_ context.Context, message string, author Author) (Commit, error) {
+// Commit commits the staged changes; a nil signKey leaves the commit unsigned.
+func (r *Repository) Commit(_ context.Context, message string, author Author, signKey *openpgp.Entity) (Commit, error) {
 	worktree, err := r.r.Worktree()
 	if err != nil {
 		return Commit{}, err
@@ -180,6 +200,7 @@ func (r *Repository) Commit(_ context.Context, message string, author Author) (C
 	releaseCommitHash, err := worktree.Commit(message, &git.CommitOptions{
 		Author:    author.signature(now),
 		Committer: author.signature(now),
+		SignKey:   signKey,
 	})
 	if err != nil {
 		return Commit{}, fmt.Errorf("failed to commit changes: %w", err)
